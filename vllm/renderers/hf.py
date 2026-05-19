@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import itertools
+import json
+import re
 import weakref
 from collections import defaultdict, deque
 from collections.abc import Sequence
+from contextlib import contextmanager
+from datetime import datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, no_type_check, overload
 
 import jinja2
 import jinja2.ext
@@ -98,6 +103,12 @@ _TOKENIZE_OVERRIDE_WARNING: Final[str] = (
     "Overriding `tokenize=False` to `True` because `prompt_embeds` "
     "post-processing requires tokenized IDs."
 )
+_SANITIZE_CONTENT_FILTER_NAME: Final[str] = "sanitize_content"
+_SANITIZED_CONTENT_PLACEHOLDER_PREFIX: Final[str] = "<vllm_user_input_"
+_SANITIZED_CONTENT_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
+    r"<vllm_user_input_[0-9a-f]{64}>"
+)
+_CONTINUE_FINAL_MESSAGE_TAG: Final[str] = "CONTINUE_FINAL_MESSAGE_TAG "
 
 
 def _ensure_prompt_embeds_placeholder_token(tokenizer: HfTokenizer) -> int:
@@ -543,12 +554,332 @@ class AssistantTracker(jinja2.ext.Extension):
         return call_block.set_lineno(lineno)
 
 
+@no_type_check
+class _SanitizedAssistantTracker(jinja2.ext.Extension):
+    tags = {"generation"}
+
+    def __init__(self, environment: jinja2.sandbox.ImmutableSandboxedEnvironment):
+        super().__init__(environment)
+        environment.extend(activate_tracker=self.activate_tracker)
+        self._rendered_blocks = None
+        self._generation_indices = None
+
+    def parse(self, parser: jinja2.parser.Parser) -> jinja2.nodes.Node:
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        call = self.call_method("_generation_support")
+        call_block = jinja2.nodes.CallBlock(call, [], [], body)
+        return call_block.set_lineno(lineno)
+
+    @jinja2.pass_eval_context
+    def _generation_support(
+        self,
+        context: jinja2.nodes.EvalContext,
+        caller: jinja2.runtime.Macro,
+    ) -> str:
+        rv = caller()
+        if self.is_active():
+            start_index = len("".join(self._rendered_blocks))
+            end_index = start_index + len(rv)
+            self._generation_indices.append((start_index, end_index))
+        return rv
+
+    def is_active(self) -> bool:
+        return self._rendered_blocks is not None or self._generation_indices is not None
+
+    @contextmanager
+    def activate_tracker(
+        self,
+        rendered_blocks: list[int],
+        generation_indices: list[int],
+    ):
+        try:
+            if self.is_active():
+                raise ValueError("AssistantTracker should not be reused before closed")
+            self._rendered_blocks = rendered_blocks
+            self._generation_indices = generation_indices
+            yield
+        finally:
+            self._rendered_blocks = None
+            self._generation_indices = None
+
+
+def _compile_sanitized_jinja_template(
+    chat_template: str,
+    sanitize_content,
+) -> jinja2.Template:
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+        return json.dumps(
+            x,
+            ensure_ascii=ensure_ascii,
+            indent=indent,
+            separators=separators,
+            sort_keys=sort_keys,
+        )
+
+    def strftime_now(format):
+        return datetime.now().strftime(format)
+
+    jinja_env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=[_SanitizedAssistantTracker, jinja2.ext.loopcontrols],
+    )
+    jinja_env.filters["tojson"] = tojson
+    jinja_env.filters[_SANITIZE_CONTENT_FILTER_NAME] = sanitize_content
+    jinja_env.globals["raise_exception"] = raise_exception
+    jinja_env.globals["strftime_now"] = strftime_now
+    return jinja_env.from_string(chat_template)
+
+
+@lru_cache(maxsize=32)
+def _should_use_sanitized_chat_template(chat_template: str) -> bool:
+    if _SANITIZE_CONTENT_FILTER_NAME not in chat_template:
+        return False
+
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=[AssistantTracker, jinja2.ext.loopcontrols],
+    )
+    env.filters[_SANITIZE_CONTENT_FILTER_NAME] = lambda value: value
+    parsed_content = env.parse(chat_template)
+    return any(
+        node.name == _SANITIZE_CONTENT_FILTER_NAME
+        for node in parsed_content.find_all(jinja2.nodes.Filter)
+    )
+
+
+def _make_sanitized_content_placeholder(content: str) -> str:
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    return f"{_SANITIZED_CONTENT_PLACEHOLDER_PREFIX}{digest}>"
+
+
+def _tokenize_sanitized_content(tokenizer: HfTokenizer, content: str) -> list[int]:
+    tokens = tokenizer.tokenize(content, split_special_tokens=True)
+    token_ids = tokenizer.convert_tokens_to_ids(tokens)
+    return cast(list[int], token_ids)
+
+
+def _split_sanitized_rendered_chat(rendered_chat: str):
+    last_end = 0
+    for match in _SANITIZED_CONTENT_PLACEHOLDER_RE.finditer(rendered_chat):
+        if match.start() > last_end:
+            yield False, rendered_chat[last_end : match.start()]
+        yield True, match.group(0)
+        last_end = match.end()
+    if last_end < len(rendered_chat):
+        yield False, rendered_chat[last_end:]
+
+
+def _restore_sanitized_placeholders(
+    rendered_chat: str,
+    content_map: dict[str, str],
+) -> str:
+    return _SANITIZED_CONTENT_PLACEHOLDER_RE.sub(
+        lambda match: content_map.get(match.group(0), match.group(0)),
+        rendered_chat,
+    )
+
+
+def _render_jinja_template_with_sanitized_content(
+    tokenizer: HfTokenizer,
+    conversation: list[ConversationMessage],
+    tools: list[dict[str, Any]] | None,
+    chat_template: str,
+    *,
+    add_generation_prompt: bool = False,
+    continue_final_message: bool = False,
+    documents: list[dict[str, str]] | None = None,
+    **kwargs,
+) -> tuple[str, dict[str, str]]:
+    content_map: dict[str, str] = {}
+    continue_placeholder: str | None = None
+
+    def sanitize_content(value: Any) -> str:
+        nonlocal continue_placeholder
+
+        content = value if isinstance(value, str) else str(value)
+        if content.endswith(_CONTINUE_FINAL_MESSAGE_TAG):
+            content = content[: -len(_CONTINUE_FINAL_MESSAGE_TAG)]
+            placeholder_content = content + _CONTINUE_FINAL_MESSAGE_TAG
+            placeholder = _make_sanitized_content_placeholder(placeholder_content)
+            continue_placeholder = placeholder
+        else:
+            placeholder = _make_sanitized_content_placeholder(content)
+
+        content_map[placeholder] = content
+        return placeholder
+
+    if continue_final_message:
+        if add_generation_prompt:
+            raise ValueError(
+                "continue_final_message and add_generation_prompt are not "
+                "compatible. Use continue_final_message when you want the "
+                "model to continue the final message, and add_generation_prompt "
+                "when you want to add a header that will prompt it to start a "
+                "new assistant message instead."
+            )
+
+        conversation = copy.deepcopy(conversation)
+        final_message = conversation[-1].get("content")
+        if final_message is None:
+            raise ValueError(
+                "continue_final_message is set but the final message has no "
+                "content to continue!"
+            )
+        if isinstance(final_message, (list, tuple)):
+            for content_block in reversed(final_message):
+                if "text" in content_block:
+                    content_block["text"] = (
+                        content_block["text"] + _CONTINUE_FINAL_MESSAGE_TAG
+                    )
+                    break
+            else:
+                raise ValueError(
+                    "continue_final_message is set but we could not find any "
+                    "text to continue in the final message!"
+                )
+        else:
+            conversation[-1]["content"] = final_message + _CONTINUE_FINAL_MESSAGE_TAG
+
+    if tools is not None:
+        from transformers.utils.chat_template_utils import get_json_schema
+
+        tool_schemas = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                tool_schemas.append(tool)
+            elif inspect.isfunction(tool) or inspect.ismethod(tool):
+                tool_schemas.append(get_json_schema(tool))
+            else:
+                raise ValueError(
+                    "Tools should either be a JSON schema, or a callable "
+                    "function with type hints and a docstring suitable for "
+                    "auto-conversion to a schema."
+                )
+    else:
+        tool_schemas = None
+
+    if documents is not None:
+        for document in documents:
+            if not isinstance(document, dict):
+                raise TypeError(
+                    "Documents should be a list of dicts with 'title' and "
+                    "'text' keys!"
+                )
+
+    template = _compile_sanitized_jinja_template(chat_template, sanitize_content)
+    template_kwargs = {**tokenizer.special_tokens_map, **kwargs}
+    rendered_chat = template.render(
+        messages=conversation,
+        tools=tool_schemas,
+        documents=documents,
+        add_generation_prompt=add_generation_prompt,
+        **template_kwargs,
+    )
+
+    if continue_final_message:
+        if continue_placeholder is None or continue_placeholder not in rendered_chat:
+            raise ValueError(
+                "continue_final_message is set but the final message does not "
+                "appear in the chat after applying the chat template! This can "
+                "happen if the chat template deletes portions of the final "
+                "message. Please verify the chat template and final message in "
+                "your chat to ensure they are compatible."
+            )
+        tag_loc = rendered_chat.rindex(continue_placeholder)
+        rendered_chat = rendered_chat[: tag_loc + len(continue_placeholder)]
+
+    return rendered_chat, content_map
+
+
+def _apply_sanitized_chat_template(
+    tokenizer: HfTokenizer,
+    conversation: list[ConversationMessage],
+    tools: list[dict[str, Any]] | None,
+    chat_template: str,
+    *,
+    tokenize: bool,
+    **kwargs,
+) -> str | list[int]:
+    add_generation_prompt = kwargs.pop("add_generation_prompt", False)
+    continue_final_message = kwargs.pop("continue_final_message", False)
+    documents = kwargs.pop("documents", None)
+    return_assistant_tokens_mask = kwargs.pop("return_assistant_tokens_mask", False)
+    padding = kwargs.pop("padding", False)
+    truncation = kwargs.pop("truncation", False)
+    max_length = kwargs.pop("max_length", None)
+    return_tensors = kwargs.pop("return_tensors", None)
+    return_dict = kwargs.pop("return_dict", False)
+    tokenizer_kwargs = kwargs.pop("tokenizer_kwargs", None)
+
+    if return_assistant_tokens_mask:
+        raise ValueError(
+            "return_assistant_tokens_mask is not supported with "
+            "sanitize_content chat templates."
+        )
+    if return_dict:
+        raise ValueError(
+            "return_dict=True is not supported with sanitize_content chat templates."
+        )
+    if return_tensors is not None:
+        raise ValueError(
+            "return_tensors is not supported with sanitize_content chat templates."
+        )
+    if padding:
+        raise ValueError(
+            "padding is not supported with sanitize_content chat templates."
+        )
+    if tokenizer_kwargs:
+        raise ValueError(
+            "tokenizer_kwargs is not supported with sanitize_content chat templates."
+        )
+
+    rendered_chat, content_map = _render_jinja_template_with_sanitized_content(
+        tokenizer,
+        conversation,
+        tools,
+        chat_template,
+        add_generation_prompt=add_generation_prompt,
+        continue_final_message=continue_final_message,
+        documents=documents,
+        **kwargs,
+    )
+
+    if not tokenize:
+        return _restore_sanitized_placeholders(rendered_chat, content_map)
+
+    token_ids: list[int] = []
+    for is_content, part in _split_sanitized_rendered_chat(rendered_chat):
+        if is_content:
+            content = content_map.get(part)
+            if content is None:
+                token_ids.extend(tokenizer.encode(part, add_special_tokens=False))
+            else:
+                token_ids.extend(_tokenize_sanitized_content(tokenizer, content))
+        else:
+            token_ids.extend(tokenizer.encode(part, add_special_tokens=False))
+
+    if truncation and max_length is not None and len(token_ids) > max_length:
+        if getattr(tokenizer, "truncation_side", "right") == "left":
+            token_ids = token_ids[-max_length:]
+        else:
+            token_ids = token_ids[:max_length]
+
+    return token_ids
+
+
 def _resolve_chat_template_kwargs(chat_template: str) -> Set[str]:
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(
         trim_blocks=True,
         lstrip_blocks=True,
         extensions=[AssistantTracker, jinja2.ext.loopcontrols],
     )
+    env.filters[_SANITIZE_CONTENT_FILTER_NAME] = lambda value: value
     parsed_content = env.parse(chat_template)
     template_vars = jinja2.meta.find_undeclared_variables(parsed_content)
     return template_vars
@@ -669,6 +1000,16 @@ def safe_apply_chat_template(
         resolved_kwargs["return_dict"] = False
 
     try:
+        if _should_use_sanitized_chat_template(chat_template):
+            return _apply_sanitized_chat_template(
+                tokenizer,
+                conversation,
+                tools,
+                chat_template,
+                tokenize=tokenize,
+                **resolved_kwargs,
+            )
+
         return tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]

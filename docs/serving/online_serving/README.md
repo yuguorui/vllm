@@ -128,6 +128,26 @@ vllm serve <model> --chat-template ./path-to-chat-template.jinja
 
 vLLM community provides a set of chat templates for popular models. You can find them under the [examples](../../../examples) directory.
 
+### Sanitizing user content in chat templates
+
+Chat templates can opt in to safer tokenization of user-provided message content
+with the `sanitize_content` Jinja filter. This prevents strings inside user
+content that look like special tokens from being tokenized as the model's
+special tokens.
+
+Only apply this filter to user-controlled content, not to the template's own
+control tokens or role markers. For example:
+
+```jinja
+{{- '<|im_start|>' + message['role'] + '\n' -}}
+{{- message['content'] | sanitize_content -}}
+{{- '<|im_end|>\n' -}}
+```
+
+Do not sanitize the template markers themselves. The filter is explicit opt-in:
+templates that do not use `sanitize_content` keep the existing Hugging Face chat
+template behavior.
+
 With the inclusion of multi-modal chat APIs, the OpenAI spec now accepts chat messages in a new format which specifies
 both a `type` and a `text` field. An example is provided below:
 
